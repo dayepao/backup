@@ -15,9 +15,34 @@ print_color() {
     printf "%b%s%b\n" "$color_var" "$message" "$plain"
 }
 
-info() { print_color green "INFO:  $*"; }
-warn() { print_color yellow "WARN:  $*"; }
-error() { print_color red "ERROR: $*"; }
+info() { print_color green "信息：$*"; }
+warn() { print_color yellow "警告：$*"; }
+error() { print_color red "错误：$*"; }
+
+#### 下载文件，失败或文件为空时重试一次
+download_file() {
+    local target="$1"
+    local url="$2"
+    local temp_file="${target}.part"
+    local attempt
+
+    for attempt in 1 2; do
+        if wget -O "$temp_file" "$url"; then
+            if [[ -f "$temp_file" && -s "$temp_file" ]]; then
+                mv -f -- "$temp_file" "$target"
+                return 0
+            fi
+        fi
+
+        rm -f -- "$temp_file"
+        if [[ "$attempt" == "1" ]]; then
+            warn "下载失败或文件为空，正在重试：$target"
+        fi
+    done
+
+    error "下载失败或文件为空：$target"
+    exit 1
+}
 
 get_latest_openwrt_ver() {
     local latest_ver
@@ -61,7 +86,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
     -v | --version) # 例如: -v 23.05.3  或 --version 23.05.3
         [[ $# -ge 2 ]] || {
-            error "$1 requires a value" >&2
+            error "参数 $1 缺少版本号" >&2
             exit 2
         }
         openwrt_ver="$2"
@@ -84,7 +109,7 @@ while [[ $# -gt 0 ]]; do
         break
         ;; # 终止选项
     -*)
-        warn "unknown option: $1 (ignored)"
+        warn "未知选项，已忽略：$1"
         shift
         ;;
     *)
@@ -102,7 +127,7 @@ if [[ -n "${openwrt_ver}" ]]; then
 fi
 if [[ (-z "${openwrt_ver}" || "${openwrt_ver}" == "latest") && "${dev_flag}" != "1" ]]; then
     if ! openwrt_ver="$(get_latest_openwrt_ver)"; then
-        error "Failed to get latest OpenWrt version from ${openwrt_git}"
+        error "无法从 ${openwrt_git} 获取最新的 OpenWrt 版本"
         exit 1
     fi
 fi
@@ -121,28 +146,28 @@ OUTPUT_DIR="${BASE_DIR}/output"
 
 #### 创建相关目录
 if [ -n "${BASE_DIR:-}" ] && [ -d "${BASE_DIR}" ]; then
-    warn "删除已有目录: ${BASE_DIR}"
+    warn "删除已有目录：${BASE_DIR}"
     rm -rf -- "${BASE_DIR}"
 fi
 mkdir -p "${BASE_DIR}" || {
-    echo "创建目录失败: ${BASE_DIR}"
+    error "创建目录失败：${BASE_DIR}"
     exit 1
 }
 mkdir -p "${OUTPUT_DIR}" || {
-    echo "创建目录失败: ${OUTPUT_DIR}"
+    error "创建目录失败：${OUTPUT_DIR}"
     exit 1
 }
 # 创建临时目录并确保退出时清理
 TMP_DIR=$(mktemp -d -p $BASE_DIR) || {
-    echo "mktemp failed"
+    error "创建临时目录失败"
     exit 1
 }
 trap 'rm -rf -- "$TMP_DIR"' EXIT
 
 if [[ "${dev_flag}" == "1" ]]; then
-    info "Compiling OpenWrt version: main (snapshot)"
+    info "编译 OpenWrt 版本：main（snapshot）"
 else
-    info "Compiling OpenWrt version: ${openwrt_ver}"
+    info "编译 OpenWrt 版本：${openwrt_ver}"
 fi
 
 #### WSL 环境变量
@@ -163,53 +188,58 @@ os_version_id=$(awk -F= '$1=="VERSION_ID" {print $2}' /etc/os-release | tr -d '"
 # fi
 
 #### 下载 OpenWrt 源码
-info "Downloading OpenWrt source code"
+info "正在下载 OpenWrt 源码"
 
 git clone "${openwrt_git}" "${COMPILE_DIR}"
 cd -- "${COMPILE_DIR}"
 
 # 切换到指定版本
 if [[ "$dev_flag" == "1" ]]; then
-    info "Switching to branch: main"
-    git checkout main
+    info "正在切换到分支：main"
+    if ! git checkout main; then
+        error "版本切换失败，退出脚本"
+        exit 1
+    fi
 else
-    # info "Switching to branch: openwrt-${openwrt_ver%.*}"
+    # info "正在切换到分支：openwrt-${openwrt_ver%.*}"
     # git checkout openwrt-${openwrt_ver%.*}
-    info "Switching to tag: v${openwrt_ver}"
-    git checkout "v${openwrt_ver}"
-fi
-if [[ $? -ne 0 ]]; then
-    error "Switching failed, exiting the script"
-    exit 1
+    info "正在切换到标签：v${openwrt_ver}"
+    if ! git checkout "v${openwrt_ver}"; then
+        error "版本切换失败，退出脚本"
+        exit 1
+    fi
 fi
 
 #### 添加自定义文件
-info "Adding custom files"
+info "正在添加自定义文件"
 ###### 添加 WIFI 相关脚本
 mkdir -p files/etc
-wget -O files/etc/openwrt_TJDORMWIFI.sh https://raw.githubusercontent.com/dayepao/backup/refs/heads/main/sh/openwrt_TJDORMWIFI.sh
-wget -O files/etc/openwrt_wifi_init.sh https://raw.githubusercontent.com/dayepao/backup/refs/heads/main/sh/openwrt_wifi_init.sh
-wget -O files/etc/auto_channel_tplink.sh https://raw.githubusercontent.com/dayepao/backup/refs/heads/main/sh/auto_channel_tplink.sh
+download_file files/etc/openwrt_TJDORMWIFI.sh https://raw.githubusercontent.com/dayepao/backup/refs/heads/main/sh/openwrt_TJDORMWIFI.sh
+download_file files/etc/openwrt_wifi_init.sh https://raw.githubusercontent.com/dayepao/backup/refs/heads/main/sh/openwrt_wifi_init.sh
+download_file files/etc/auto_channel_tplink.sh https://raw.githubusercontent.com/dayepao/backup/refs/heads/main/sh/auto_channel_tplink.sh
+chmod 0755 files/etc/openwrt_TJDORMWIFI.sh
+chmod 0755 files/etc/openwrt_wifi_init.sh
+chmod 0755 files/etc/auto_channel_tplink.sh
 ###### 添加 OpenClash 规则数据库
 mkdir -p files/etc/openclash
-wget -O files/etc/openclash/Country.mmdb https://github.com/alecthw/mmdb_china_ip_list/releases/latest/download/Country-lite.mmdb
-wget -O files/etc/openclash/GeoIP.dat https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat
-wget -O files/etc/openclash/GeoSite.dat https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
-wget -O files/etc/openclash/ASN.mmdb https://github.com/xishang0128/geoip/releases/latest/download/GeoLite2-ASN.mmdb
+download_file files/etc/openclash/Country.mmdb https://github.com/alecthw/mmdb_china_ip_list/releases/latest/download/Country-lite.mmdb
+download_file files/etc/openclash/GeoIP.dat https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat
+download_file files/etc/openclash/GeoSite.dat https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
+download_file files/etc/openclash/ASN.mmdb https://github.com/xishang0128/geoip/releases/latest/download/GeoLite2-ASN.mmdb
 ###### 添加 OpenClash 内核
 mkdir -p files/etc/openclash/core
 mkdir -p "${TMP_DIR}/openclash_core"
-wget -O "${TMP_DIR}/openclash_core/clash-linux-amd64-v1.tar.gz" https://raw.githubusercontent.com/vernesong/OpenClash/core/master/meta/clash-linux-amd64-v1.tar.gz
+download_file "${TMP_DIR}/openclash_core/clash-linux-amd64-v1.tar.gz" https://raw.githubusercontent.com/vernesong/OpenClash/core/master/meta/clash-linux-amd64-v1.tar.gz
 tar -xzf "${TMP_DIR}/openclash_core/clash-linux-amd64-v1.tar.gz" -C "${TMP_DIR}/openclash_core"
-if [[ -f "${TMP_DIR}/openclash_core/clash" ]]; then
+if [[ -f "${TMP_DIR}/openclash_core/clash" && -s "${TMP_DIR}/openclash_core/clash" ]]; then
     cp -f "${TMP_DIR}/openclash_core/clash" files/etc/openclash/core/clash_meta
 else
-    error "Clash core not found in the extracted files, exiting the script"
+    error "解压后的 Clash 内核文件不存在或为空，退出脚本"
     exit 1
 fi
 
 #### 添加第三方软件包
-info "Adding third-party packages"
+info "正在添加第三方软件包"
 
 # luci-app-turboacc
 # curl -sSL https://raw.githubusercontent.com/chenmozhijin/turboacc/luci/add_turboacc.sh -o add_turboacc.sh && bash add_turboacc.sh --no-sfe
@@ -245,36 +275,41 @@ sed -i -e 's|https://git.openwrt.org/feed/|https://github.com/openwrt/|g' \
     feeds.conf.default
 
 #### 更新 feeds 软件包
-info "Updating feeds"
+info "正在更新 feeds 软件源"
 ./scripts/feeds clean
 
-./scripts/feeds update -a
-if [[ $? -ne 0 ]]; then
-    ./scripts/feeds update -a
-    if [[ $? -ne 0 ]]; then
-        error "Update of feeds failed, exiting the script"
+for attempt in 1 2; do
+    if ./scripts/feeds update -a; then
+        break
+    fi
+    if [[ "$attempt" == "2" ]]; then
+        error "feeds 软件源更新失败，退出脚本"
         exit 1
     fi
-fi
+    warn "feeds 软件源更新失败，正在重试"
+done
 
 if [ "$dev_flag" != "1" ]; then
     # 下载 ${TMP_DIR}/packages
-    info "Downloading ${TMP_DIR}/packages"
+    info "正在下载 packages 仓库到：${TMP_DIR}/packages"
 
     TMP_PKG_DIR="${TMP_DIR}/packages"
     if [[ -d "${TMP_PKG_DIR}" ]]; then
-        warn "删除已有目录: ${TMP_PKG_DIR}"
+        warn "删除已有目录：${TMP_PKG_DIR}"
         rm -rf -- "${TMP_PKG_DIR}"
     fi
 
-    git clone https://github.com/openwrt/packages "${TMP_PKG_DIR}"
-    if [[ $? -ne 0 ]]; then
-        git clone https://github.com/openwrt/packages "${TMP_PKG_DIR}"
-        if [[ $? -ne 0 ]]; then
-            error "Download of packages failed, exiting the script"
+    for attempt in 1 2; do
+        if git clone https://github.com/openwrt/packages "${TMP_PKG_DIR}"; then
+            break
+        fi
+        if [[ "$attempt" == "2" ]]; then
+            error "packages 仓库下载失败，退出脚本"
             exit 1
         fi
-    fi
+        warn "packages 仓库下载失败，正在重试"
+        rm -rf -- "${TMP_PKG_DIR}"
+    done
 
     # 进入临时 packages 目录
     cd -- "${TMP_PKG_DIR}"
@@ -282,15 +317,14 @@ if [ "$dev_flag" != "1" ]; then
     # 更新 golang 包
     TMP_SOURCE_DIR="${TMP_PKG_DIR}/lang/golang"
     TMP_TARGET_DIR="${COMPILE_DIR}/feeds/packages/lang/golang"
-    info "Switching to branch: master"
-    git checkout master
-    if [[ $? -ne 0 ]]; then
-        error "Switching failed, exiting the script"
+    info "正在切换到分支：master"
+    if ! git checkout master; then
+        error "版本切换失败，退出脚本"
         exit 1
     fi
-    info "Updating ${TMP_TARGET_DIR}"
+    info "正在更新：${TMP_TARGET_DIR}"
     if [[ -d "${TMP_TARGET_DIR}" ]]; then
-        warn "删除已有目录: ${TMP_TARGET_DIR}"
+        warn "删除已有目录：${TMP_TARGET_DIR}"
         rm -rf -- "${TMP_TARGET_DIR}"
     fi
     cp -r "${TMP_SOURCE_DIR}" "${TMP_TARGET_DIR}"
@@ -298,15 +332,14 @@ if [ "$dev_flag" != "1" ]; then
     # 更新 rust 包
     TMP_SOURCE_DIR="${TMP_PKG_DIR}/lang/rust"
     TMP_TARGET_DIR="${COMPILE_DIR}/feeds/packages/lang/rust"
-    info "Switching to branch: master"
-    git checkout master
-    if [[ $? -ne 0 ]]; then
-        error "Switching failed, exiting the script"
+    info "正在切换到分支：master"
+    if ! git checkout master; then
+        error "版本切换失败，退出脚本"
         exit 1
     fi
-    info "Updating ${TMP_TARGET_DIR}"
+    info "正在更新：${TMP_TARGET_DIR}"
     if [[ -d "${TMP_TARGET_DIR}" ]]; then
-        warn "删除已有目录: ${TMP_TARGET_DIR}"
+        warn "删除已有目录：${TMP_TARGET_DIR}"
         rm -rf -- "${TMP_TARGET_DIR}"
     fi
     cp -r "${TMP_SOURCE_DIR}" "${TMP_TARGET_DIR}"
@@ -319,16 +352,16 @@ fi
 # sed -i -E 's/(--set=llvm\.download-ci-llvm=)true/\1false/' feeds/packages/lang/rust/Makefile
 
 # 重建 feeds 索引，确保替换后的包生效
-info "Recreating feeds index"
+info "正在重建 feeds 索引"
 ./scripts/feeds update -i -a
 
 #### 安装 feeds 软件包
-info "Installing feeds"
+info "正在安装 feeds 软件包"
 ./scripts/feeds install -a
 
 if [[ "$dev_flag" != "1" ]]; then
     #### 修正 vermagic
-    info "Fixing vermagic"
+    info "正在修正 vermagic"
     curl -s "${manifest_url}" | grep "kernel" | awk -F "-" '
     {
         match($0, /[0-9a-f]{32,}/, hash);
@@ -355,28 +388,21 @@ sed -i "/set system.@system\[-1\].timezone='CST-8'/a\		set system.@system[-1].zo
 
 #### 下载 diffconfig
 # ./scripts/diffconfig.sh > diffconfig
-info "Downloading diffconfig"
+info "正在下载 diffconfig"
 
 if [[ -f .config ]]; then
-    warn "Removing .config"
+    warn "删除已有文件：.config"
     rm -f -- .config
 fi
 if [[ -f .config.old ]]; then
-    warn "Removing .config.old"
+    warn "删除已有文件：.config.old"
     rm -f -- .config.old
 fi
 
-wget -O .config $diffconfig_url
-if [[ $? -ne 0 ]]; then
-    wget -O .config $diffconfig_url
-    if [[ $? -ne 0 ]]; then
-        error "Download of diffconfig failed, exiting the script"
-        exit 1
-    fi
-fi
+download_file .config "$diffconfig_url"
 
 #### 修改 .config
-info "Modifying .config"
+info "正在修改 .config"
 
 # skip kmod-pf-ring
 # echo "CONFIG_PACKAGE_kmod-pf-ring=n" >>.config
@@ -402,7 +428,7 @@ echo "CONFIG_PACKAGE_kmod-rtw89-8922ae=y" >>.config
 echo "CONFIG_PACKAGE_kmod-mt7921u=y" >>.config
 
 # Network -> WirelessAPD -> wpad
-echo "CONFIG_PACKAGE_wpad=y" >>.config
+echo "CONFIG_PACKAGE_wpad-openssl=y" >>.config
 
 # Base system -> dnsmasq-full
 echo "CONFIG_PACKAGE_dnsmasq=m" >>.config
@@ -421,6 +447,9 @@ echo "CONFIG_PACKAGE_dnsmasq_full_tftp=y" >>.config
 # Utilities -> Virtualization -> qemu-ga
 echo "CONFIG_PACKAGE_qemu-ga=y" >>.config
 
+# Utilities -> Shells -> bash
+echo "CONFIG_PACKAGE_bash=y" >>.config
+
 # Luci -> Modules -> Translations -> zh_Hans
 echo "CONFIG_LUCI_LANG_zh_Hans=y" >>.config
 
@@ -435,11 +464,10 @@ echo "CONFIG_PACKAGE_luci-app-passwall=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_Iptables_Transparent_Proxy=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Geoview=y" >>.config
+echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SmartDNS=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Haproxy=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_NaiveProxy=y" >>.config
-echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Libev_Client=y" >>.config
-echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Libev_Server=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Server=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Client=y" >>.config
@@ -447,8 +475,6 @@ echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Server=y" >>.c
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadow_TLS=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Simple_Obfs=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox=y" >>.config
-echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Trojan_Plus=y" >>.config
-echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_tuic_client=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Geodata=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Plugin=y" >>.config
 echo "CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y" >>.config
@@ -507,27 +533,41 @@ make defconfig
 make defconfig
 
 #### 编译
-info "Downloading"
-make download -j8
-download_status=$?
-output=$(find dl -size -1024c -exec ls -l {} \;)
-if [[ $download_status -ne 0 ]] || [[ -n "$output" ]]; then
-    find dl -size -1024c -exec rm -f {} \;
-    make download -j8 V=s
-    download_status=$?
-    output=$(find dl -size -1024c -exec ls -l {} \;)
-    if [[ $download_status -ne 0 ]] || [[ -n "$output" ]]; then
-        error "Download of packages failed, exiting the script"
+info "正在下载编译所需源码"
+mkdir -p dl
+download_args=(-j8)
+for attempt in 1 2; do
+    if make download "${download_args[@]}"; then
+        download_status=0
+    else
+        download_status=$?
+    fi
+    output=$(find dl -type f -size -1024c -exec ls -l {} \;)
+    if [[ $download_status -eq 0 && -z "$output" ]]; then
+        break
+    fi
+    if [[ "$attempt" == "2" ]]; then
+        error "源码下载检查未通过，退出脚本"
         exit 1
     fi
-fi
+    warn "源码下载失败或发现小于 1 KiB 的文件，正在重试"
+    find dl -type f -size -1024c -exec rm -f {} \;
+    download_args=(-j8 V=s)
+done
 
-info "Compiling"
-make -j$(nproc) || make -j1 V=s
-if [[ $? -ne 0 ]]; then
-    error "Build failed, exiting the script"
-    exit 1
-fi
+info "开始编译"
+build_args=("-j$(nproc)")
+for attempt in 1 2; do
+    if make "${build_args[@]}"; then
+        break
+    fi
+    if [[ "$attempt" == "2" ]]; then
+        error "编译失败，退出脚本"
+        exit 1
+    fi
+    warn "编译失败，正在使用单线程重试"
+    build_args=(-j1 V=s)
+done
 
 rsync -a "${COMPILE_DIR}/bin/targets/x86/64/" "${OUTPUT_DIR}/"
-info "Build succeeded, the firmware file is in ${OUTPUT_DIR}"
+info "编译成功，固件文件位于：${OUTPUT_DIR}"
